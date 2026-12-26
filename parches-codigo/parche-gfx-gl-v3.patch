@@ -1,0 +1,1246 @@
+diff --git a/platform/gl/gfx_gl.c b/platform/gl/gfx_gl.c
+index a8adb9c..c4d817d 100644
+--- a/platform/gl/gfx_gl.c
++++ b/platform/gl/gfx_gl.c
+@@ -8,6 +8,7 @@
+  * Mesa's llvmpipe (LIBGL_ALWAYS_SOFTWARE=1), as the oracle's. Shared by the
+  * platforms; the context is theirs (gl_host.h): SDL3 on Linux, vitaGL on
+  * the PS Vita. */
++#include <math.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -18,6 +19,20 @@
+ #include "hal.h"
+ #include "prof.h"
+ #include "work.h"
++#ifdef SR2_H700_GLES
++/* Prototypes are essential: without them C promotes float arguments to
++ * double, and AArch64 Mali reads the low half of the double bits as a
++ * float (1.0 becomes 0.0), collapsing clear depth and depth range to 0. */
++void glClearDepthf(float);
++void glDepthRangef(float, float);
++#define glClearDepth glClearDepthf
++#define glDepthRange glDepthRangef
++/* GLES entry points SDL_opengl.h does not declare (v2.6 diag26 readback) */
++void glGetUniformiv(unsigned, int, int *);
++void glGetVertexAttribiv(unsigned, unsigned, int *);
++void glGetVertexAttribPointerv(unsigned, unsigned, void **);
++void glDeleteFramebuffers(int, const unsigned *);
++#endif
+ 
+ /* the GL 2.0 / ES 2.0 entry points beyond GL 1.1, and the framebuffer
+  * objects (ES 2.0 core, GL 3.0 or ARB_framebuffer_object) */
+@@ -110,9 +125,17 @@ static int SY(int y)
+ static void target_storage(void)
+ {
+     glBindTexture(GL_TEXTURE_2D, target);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)rw, (GLsizei)rh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)rw, (GLsizei)rh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+     p_glBindRenderbuffer(GL_RENDERBUFFER, depth);
+-    p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (GLsizei)rw, (GLsizei)rh);
++    /* H700 v1.8: Mali-G31 got a 16-bit depth buffer here while desktop/Vita
++     * paths effectively had more precision. The background writes depth and
++     * the course/car then lose LEQUAL against it (stage 2: background only).
++     * ES3 has DEPTH_COMPONENT24 core; ES2 keeps 16. */
++    { const char *ver = (const char *)glGetString(GL_VERSION);
++      const int es3 = ver && strstr(ver, "OpenGL ES 3");
++      p_glRenderbufferStorage(GL_RENDERBUFFER, es3 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16,
++                              (GLsizei)rw, (GLsizei)rh);
++      static int said; if (!said++) fprintf(stderr, "[gfx] target RGBA8 depth=%d (%s)\n", es3 ? 24 : 16, ver ? ver : "?"); }
+     if (fb_samples) {
+         p_glBindRenderbuffer(GL_RENDERBUFFER, ms_color);
+         p_rbms(GL_RENDERBUFFER, fb_samples, GL_RGBA8, (GLsizei)rw, (GLsizei)rh);
+@@ -158,6 +181,7 @@ static uint8_t tex_alpha[MAX_TEX];      /* the texture has non-opaque texels (th
+  * format without alpha, as src/dx6 converts it, which is therefore
+  * premultiplied (case CKEY 3 below); tex_mip, its mipmaps were made */
+ static uint8_t tex_keyonly[MAX_TEX], tex_mip[MAX_TEX], tex_uploads[MAX_TEX];
++static short tex_w[MAX_TEX], tex_h[MAX_TEX]; /* v1.5 diag */
+ 
+ /* The GL state a draw leaves, so that the next draw only sets what differs
+  * (vitaGL is the bottleneck at 16:9). The same state at
+@@ -172,7 +196,7 @@ static uint8_t tex_keyonly[MAX_TEX], tex_mip[MAX_TEX], tex_uploads[MAX_TEX];
+ enum { U_HAS_TEX, U_TEX_ALPHA, U_BLEND, U_CKEY, U_SPEC, U_FOG, U_FOG_COLOR, U_FOG_RANGE,
+        U_XMODE, U_XR0, U_XR1, U_XR2, U_XR3, U_XFOG, U_XTL,
+        U_LDIR, U_LQ, U_LBASE, U_LMIN, U_LLO, U_LHI, U_LM0, U_LM1, U_LM2, U_LM3, U_LNFIX, U_LK,
+-       U_LDIR2, U_LBASE2, U_LMIN2, U_FADE, U_LTGU, U_LTGV, U_N };
++       U_LDIR2, U_LBASE2, U_LMIN2, U_FADE, U_LTGU, U_LTGV, U_FAULT, U_N };
+ enum { L_P, L_D, L_C, L_R, L_F, L_N };                     /* the point lights' uniform arrays */
+ static struct {
+     int valid;
+@@ -185,7 +209,7 @@ static const char *const U_NAME[U_N] = { "u_has_tex", "u_tex_alpha", "u_blend",
+                                          "u_fog_color", "u_fog_range", "u_xmode", "u_xr0", "u_xr1", "u_xr2",
+                                          "u_xr3", "u_xfog", "u_xtl", "u_ldir", "u_lq", "u_lbase", "u_lmin",
+                                          "u_llo", "u_lhi", "u_lm0", "u_lm1", "u_lm2", "u_lm3", "u_lnfix", "u_lk",
+-                                         "u_ldir2", "u_lbase2", "u_lmin2", "u_fade", "u_ltgu", "u_ltgv" };
++                                         "u_ldir2", "u_lbase2", "u_lmin2", "u_fade", "u_ltgu", "u_ltgv", "u_fault" };
+ static const char *const L_NAME[L_N] = { "u_lp", "u_ld", "u_lc", "u_lr", "u_lf" };
+ /* a program of the scene and its uniforms: their places (-1: not in it) and
+  * the values each was last given (a program keeps its own) */
+@@ -293,6 +317,7 @@ static inline void flush_from_call(void)
+ static void forget(void)
+ {
+     gc.valid = 0;
++    gc.zr[0] = gc.zr[1] = -1.0f; /* present/write set glDepthRange(0,1) behind the cache */
+ }
+ 
+ static void forget_texture(int id)                         /* id 0: only the binding */
+@@ -302,6 +327,632 @@ static void forget_texture(int id)                         /* id 0: only the bin
+     gc.tex = 0;                                             /* the texture bound: unknown */
+ }
+ 
++/* ---- v1.7 diag (H700): automatic whitediff + per-segment state summary.
++ * The v1.5/v1.6 diag only counted xform==1 draws and printed nothing on the
++ * exact build (its draws are xform 0/2), and the fault modes needed marker
++ * files. Now: whitediff is the default (SR2_GFX_FAULT=none turns it off),
++ * every xform is counted, and a summary is printed per segment: when a
++ * race-like run of heavy frames starts/ends (so race 1 and race 2 can be
++ * compared) and every 600 presents. State recorded: diffuse per xform,
++ * texture uploads/frees/reuse, background-like large draws, scissor rects,
++ * clears, depth/blend/fog/cull state combos, and the real GL state at the
++ * end of the frame. */
++#ifndef GL_FRAMEBUFFER_BINDING
++#define GL_FRAMEBUFFER_BINDING 0x8CA6
++#endif
++#ifndef GL_CURRENT_PROGRAM
++#define GL_CURRENT_PROGRAM 0x8B8D
++#endif
++#ifndef GL_TEXTURE_BINDING_2D
++#define GL_TEXTURE_BINDING_2D 0x8069
++#endif
++#ifndef GL_BLEND_SRC_RGB
++#define GL_BLEND_SRC_RGB 0x80C9
++#endif
++#ifndef GL_BLEND_DST_RGB
++#define GL_BLEND_DST_RGB 0x80C8
++#endif
++typedef struct {
++    unsigned long draws[4], tex[4], black[4], fog[4], blend[4], zoff[4], zwriteoff[4], npotwrap[4], verts[4];
++    double sr[4], sg[4], sb[4], sa[4];
++    float umin, umax, vmin, vmax;
++    unsigned long uv_out, uv_n;
++    float posmin[4][4], posmax[4][4];
++    unsigned long w_nonpos[4], nan_pos[4];
++    unsigned long clears, clear_color, clear_depth, uploads, frees, reuploads, size_changes, tex_distinct;
++    uint8_t seen[MAX_TEX];
++    int sc_rects[16][4], sc_nrect;
++    unsigned long sc_nonfull, sc_other;
++    struct { uint32_t key; unsigned long n; char txt[112]; } combo[48];
++    int ncombo;
++    unsigned long combo_other;
++    struct { int x1, y1, x2, y2, flags; uint32_t argb; unsigned long n; } clr[8];
++    int nclr;
++    unsigned long bg_draws;
++    int bg_tex[6], nbg;
++    char bg_ex[6][176];
++    /* v2.1 diag21: read-only. Categories: 0 all, 1 bg-like (large tex, nv<=8),
++     * 2 body-like (specular on, no colour-key, tex>=128x128, nv>8), 3 other.
++     * Means are mean-of-per-draw-means over up to 64 sampled vertices/draw. */
++    unsigned long d21_draws[4], d21_sampled[4], d21_spec_on[4], d21_fog_on[4];
++    double d21_spec[4][4], d21_diff[4][4], d21_fogv[4];
++    float d21_fogmin[4], d21_fogmax[4];
++    unsigned long d21_nan_fog[4], d21_inf_fog[4], d21_nan_uv[4], d21_inf_uv[4];
++    unsigned long d21_nan_pos[4], d21_inf_pos[4], d21_black_spec[4], d21_white_spec[4];
++    unsigned long d21_light_draws[4], d21_nan_light[4], d21_inf_light[4];
++    unsigned long d21_nan_state[4], d21_inf_state[4];
++    int d21_nex;
++    struct { int cat, tex, nv; char txt[220]; } d21_ex[10];
++} diag_seg;
++static diag_seg dg;
++static unsigned long dg_presents, dg_seg_no = 1, dg_race_no;
++static int dg_in_race, dg_heavy_run, dg_light_run, dg_started;
++static unsigned long dg_frame_draws, dg_frame_heavy;
++/* v2.4 captura FBO (H700): read-only PPM dumps of the internal picture,
++ * scheduled automatically (every 300 presents + race start +240/+960) into
++ * SR2_CAPTURE_DIR. Executed after resolve(), before the blit: no draw,
++ * shader or state change beyond the read itself. */
++static int cap_pending;
++static char cap_reason[96];
++static unsigned long cap_race_at[2], cap_count;
++/* v2.5 diag25 (H700): read-only. (a) every upload of texture id 10 dumped
++ * as PPM RGB + PPM alpha into SR2_CAPTURE_DIR (id 10 is reused: menu car,
++ * race car and stage textures all pass through it, so each upload is a
++ * separate numbered file with stats+hash in the log). (b) per-frame draw
++ * order of background-like vs body/model-like draws (plus clears), printed
++ * at the capture presents, so stage 2 can be compared with stage 1: who
++ * draws first/last, interleaving, state. No draw/shader/state change. */
++static unsigned long tex10_count;
++/* v2.6 diag26 (H700): read-only BODY/tex10 UV + atlas + binding probe.
++ * Keep the latest CPU upload of id 10 so vertex UVs can be sampled on the
++ * CPU exactly as GL would (nearest texel, wrap/clamp from the draw state,
++ * v=0 = last uploaded row), and compare with a GPU readback of the bound
++ * texture through a temporary FBO (state restored, image untouched). */
++static uint8_t *diag26_cpu;
++static int diag26_cpu_w, diag26_cpu_h;
++static unsigned long diag26_cpu_gen, diag26_cpu_presents, diag26_cpu_race;
++static uint32_t diag26_cpu_hash;
++static unsigned long diag26_probes, diag26_last_present, diag26_last_race;
++typedef struct { unsigned long seq; int cat, tex, tw, th, nv, tb, bl, src, dst, zt, zf, zw, fog, ck, spec;
++                 double dr, dg, db, da; } ord_ev;
++static ord_ev ord_evbuf[128];
++static unsigned long ord_seq, ord_frame_seq, ord_nbg, ord_nbody, ord_nmodel, ord_nclear, ord_nother;
++static int ord_nev, ord_lastcat, ord_transitions;
++static void ord_record(int cat, const hal_draw_state *s, int t, int nv, double dr, double dg, double db, double da)
++{
++    ord_seq++; ord_frame_seq++;
++    if (cat == 1) ord_nbg++; else if (cat == 2) ord_nbody++;
++    else if (cat == 3) ord_nmodel++; else if (cat == 4) ord_nclear++; else ord_nother++;
++    if (cat >= 1 && cat <= 4) {
++        if (ord_lastcat && ord_lastcat != cat) ord_transitions++;
++        ord_lastcat = cat;
++        if (ord_nev < 128) {
++            ord_ev *e = &ord_evbuf[ord_nev++];
++            e->seq = ord_frame_seq; e->cat = cat; e->tex = t;
++            e->tw = t ? tex_w[t] : 0; e->th = t ? tex_h[t] : 0; e->nv = nv;
++            e->tb = s ? s->tex_blend : -1; e->bl = s ? s->blend : -1;
++            e->src = s ? s->src_blend : -1; e->dst = s ? s->dst_blend : -1;
++            e->zt = s ? s->z_test : -1; e->zf = s ? s->z_func : -1; e->zw = s ? s->z_write : -1;
++            e->fog = s ? s->fog : -1; e->ck = s ? s->colorkey : -1; e->spec = s ? s->specular : -1;
++            e->dr = dr; e->dg = dg; e->db = db; e->da = da;
++        }
++    }
++}
++static void ord_frame_reset(void)
++{
++    ord_frame_seq = ord_nbg = ord_nbody = ord_nmodel = ord_nclear = ord_nother = 0;
++    ord_nev = ord_lastcat = ord_transitions = 0;
++}
++static void ord_dump(const char *why)
++{
++    static const char *const cn[5] = { "?", "BG", "BODY", "MODEL", "CLEAR" };
++    unsigned long first[5] = {0}, last[5] = {0};
++    for (int i = 0; i < ord_nev; i++) {
++        int c = ord_evbuf[i].cat;
++        if (!first[c]) first[c] = ord_evbuf[i].seq;
++        last[c] = ord_evbuf[i].seq;
++    }
++    fprintf(stderr, "[orden25] why=%s presents=%lu race=%lu frame-draws=%lu bg=%lu body=%lu model=%lu clear=%lu other=%lu transitions=%d "
++                    "first/last BG=%lu/%lu BODY=%lu/%lu MODEL=%lu/%lu CLEAR=%lu/%lu\n",
++            why, dg_presents + 1, dg_race_no, ord_frame_seq, ord_nbg, ord_nbody, ord_nmodel, ord_nclear, ord_nother,
++            ord_transitions, first[1], last[1], first[2], last[2], first[3], last[3], first[4], last[4]);
++    for (int i = 0; i < ord_nev; i++) {
++        ord_ev *e = &ord_evbuf[i];
++        fprintf(stderr, "[orden25] #%lu %s tex=%d %dx%d nv=%d tb%d bl%d/%d/%d z%d/%d/%d fog%d ck%d spec%d diff=%.0f,%.0f,%.0f,%.0f\n",
++                e->seq, cn[e->cat], e->tex, e->tw, e->th, e->nv, e->tb, e->bl, e->src, e->dst,
++                e->zt, e->zf, e->zw, e->fog, e->ck, e->spec, e->dr, e->dg, e->db, e->da);
++    }
++    if (ord_nbg + ord_nbody + ord_nmodel + ord_nclear > (unsigned long)ord_nev)
++        fprintf(stderr, "[orden25] (event list truncated at 128; counts above are complete)\n");
++    fflush(stderr);
++}
++static void cap_schedule(const char *why)
++{
++    if (!getenv("SR2_CAPTURE_DIR") || cap_count >= 24)
++        return;
++    if (cap_pending)
++        snprintf(cap_reason + strlen(cap_reason), sizeof cap_reason - strlen(cap_reason), "+%s", why);
++    else
++        snprintf(cap_reason, sizeof cap_reason, "%s", why);
++    cap_pending = 1;
++}
++static void diag_reset(void)
++{
++    memset(&dg, 0, sizeof dg);
++    dg.umin = dg.vmin = 1e9f;
++    dg.umax = dg.vmax = -1e9f;
++    for (int i = 0; i < 4; i++) {
++        dg.d21_fogmin[i] = 1e30f;
++        dg.d21_fogmax[i] = -1e30f;
++        for (int k = 0; k < 4; k++)
++            dg.posmin[i][k] = 1e30f, dg.posmax[i][k] = -1e30f;
++    }
++    dg_started = 1;
++}
++static void diag_combo(const hal_draw_state *s, int t)
++{
++    char txt[112];
++    int bucket = !t ? 0 : tex_w[t] >= 256 ? 3 : tex_w[t] >= 64 ? 2 : 1;
++    snprintf(txt, sizeof txt, "x%d tb%d bl%d/%d/%d z%d/%d/%d cull%d fog%d ck%d spec%d wrap%d texb%d",
++             s->xform, s->tex_blend, s->blend, s->src_blend, s->dst_blend, s->z_test, s->z_func,
++             s->z_write, s->cull, s->fog, s->colorkey, s->specular, s->tex_wrap, bucket);
++    uint32_t key = 2166136261u;
++    for (const char *c = txt; *c; c++)
++        key = (key ^ (uint8_t)*c) * 16777619u;
++    for (int i = 0; i < dg.ncombo; i++)
++        if (dg.combo[i].key == key && !strcmp(dg.combo[i].txt, txt)) {
++            dg.combo[i].n++;
++            return;
++        }
++    if (dg.ncombo < 48) {
++        dg.combo[dg.ncombo].key = key;
++        dg.combo[dg.ncombo].n = 1;
++        snprintf(dg.combo[dg.ncombo].txt, sizeof dg.combo[0].txt, "%s", txt);
++        dg.ncombo++;
++    } else
++        dg.combo_other++;
++}
++static int d21_badf(float x, int *is_inf)
++{
++    *is_inf = __builtin_isinf(x);
++    return __builtin_isnan(x) || *is_inf;
++}
++static void d21_light_bad(const hal_draw_state *s, unsigned long *nan_n, unsigned long *inf_n)
++{
++    *nan_n = *inf_n = 0;
++    const float state_f[] = { s->fog_start, s->fog_end, s->z_min, s->z_max, s->fade_t };
++    for (unsigned i = 0; i < sizeof state_f / sizeof state_f[0]; i++) {
++        int inf;
++        if (d21_badf(state_f[i], &inf))
++            inf ? (*inf_n)++ : (*nan_n)++;
++    }
++    if (!s->light)
++        return;
++    const hal_light *L = s->light;
++    const float *arrs[] = { L->dir, L->q, L->base, L->minv, L->lo, L->hi, L->nfix,
++                            L->dir2, L->base2, L->minv2, L->tgu, L->tgv };
++    for (unsigned a = 0; a < sizeof arrs / sizeof arrs[0]; a++)
++        for (int k = 0; k < 4; k++) {
++            int inf;
++            if (d21_badf(arrs[a][k], &inf))
++                inf ? (*inf_n)++ : (*nan_n)++;
++        }
++    for (int r = 0; r < 4; r++)
++        for (int k = 0; k < 4; k++) {
++            int inf;
++            if (d21_badf(L->m[r][k], &inf))
++                inf ? (*inf_n)++ : (*nan_n)++;
++        }
++    const float one[] = { L->zero, L->k1 };
++    for (unsigned i = 0; i < 2; i++) {
++        int inf;
++        if (d21_badf(one[i], &inf))
++            inf ? (*inf_n)++ : (*nan_n)++;
++    }
++    int n = L->n > HAL_LIGHTS_MAX ? HAL_LIGHTS_MAX : L->n;
++    for (int i = 0; i < n; i++) {
++        const float *pa[] = { L->lp[i], L->ld[i], L->lc[i], L->lr[i], L->lf[i] };
++        for (unsigned a = 0; a < 5; a++)
++            for (int k = 0; k < 4; k++) {
++                int inf;
++                if (d21_badf(pa[a][k], &inf))
++                    inf ? (*inf_n)++ : (*nan_n)++;
++            }
++    }
++}
++static void diag_draw(const hal_draw_state *s, int t, const int sc[4], const hal_vertex *v, int nv)
++{
++    if (!dg_started)
++        diag_reset();
++    int xi = s->xform <= 2 ? s->xform : 3;
++    dg.draws[xi]++;
++    dg.verts[xi] += (unsigned long)(nv > 0 ? nv : 0);
++    dg_frame_draws++;
++    if (s->xform != 2)
++        dg_frame_heavy++;
++    if (t) {
++        dg.tex[xi]++;
++        if (!dg.seen[t]) {
++            dg.seen[t] = 1;
++            dg.tex_distinct++;
++        }
++        if (s->tex_wrap && ((tex_w[t] & (tex_w[t] - 1)) || (tex_h[t] & (tex_h[t] - 1))))
++            dg.npotwrap[xi]++;
++    }
++    if (s->fog)
++        dg.fog[xi]++;
++    if (s->blend)
++        dg.blend[xi]++;
++    if (!s->z_test)
++        dg.zoff[xi]++;
++    if (!s->z_write)
++        dg.zwriteoff[xi]++;
++    /* scissor */
++    if (sc[2] < (int)rw || sc[3] < (int)rh)
++        dg.sc_nonfull++;
++    int found = 0;
++    for (int i = 0; i < dg.sc_nrect; i++)
++        if (!memcmp(dg.sc_rects[i], sc, sizeof dg.sc_rects[i]))
++            found = 1;
++    if (!found) {
++        if (dg.sc_nrect < 16)
++            memcpy(dg.sc_rects[dg.sc_nrect++], sc, sizeof dg.sc_rects[0]);
++        else
++            dg.sc_other++;
++    }
++    diag_combo(s, t);
++    double sr = 0, sg = 0, sb = 0, sa2 = 0;
++    double spr = 0, spg = 0, spb = 0, spa = 0, fog_sum = 0;
++    unsigned long nan_fog = 0, inf_fog = 0, nan_uv = 0, inf_uv = 0, nan_pos21 = 0, inf_pos21 = 0;
++    float fog_min = 1e30f, fog_max = -1e30f;
++    int sampled = 0;
++    float dumin = 1e9f, dumax = -1e9f, dvmin = 1e9f, dvmax = -1e9f;
++    if (nv > 0) {
++        unsigned mx = 0;
++        int step = nv > 64 ? nv / 64 : 1, cnt = 0;
++        sampled = 0;
++        for (int i = 0; i < nv; i += step) {
++            uint32_t d = v[i].diffuse;
++            unsigned b = d & 255, g = d >> 8 & 255, r = d >> 16 & 255, a = d >> 24 & 255;
++            sr += r, sg += g, sb += b;
++            sa2 += a;
++            { uint32_t sp = v[i].specular;
++              spr += sp >> 16 & 255, spg += sp >> 8 & 255, spb += sp & 255, spa += sp >> 24 & 255; }
++#ifndef SR2_FAST_INACCURACY
++            { int inf;
++              if (d21_badf(v[i].fog, &inf))
++                  inf ? inf_fog++ : nan_fog++;
++              else {
++                  fog_sum += v[i].fog;
++                  if (v[i].fog < fog_min) fog_min = v[i].fog;
++                  if (v[i].fog > fog_max) fog_max = v[i].fog;
++              } }
++#endif
++            cnt++; sampled = cnt;
++            unsigned lum = r > g ? (r > b ? r : b) : (g > b ? g : b);
++            if (lum > mx)
++                mx = lum;
++            if (t) {
++                float u = v[i].u, vv = v[i].v;
++                { int inf;
++                  if (d21_badf(u, &inf)) inf ? inf_uv++ : nan_uv++;
++                  if (d21_badf(vv, &inf)) inf ? inf_uv++ : nan_uv++; }
++                if (u < dg.umin) dg.umin = u;
++                if (u > dg.umax) dg.umax = u;
++                if (vv < dg.vmin) dg.vmin = vv;
++                if (vv > dg.vmax) dg.vmax = vv;
++                if (u < dumin) dumin = u;
++                if (u > dumax) dumax = u;
++                if (vv < dvmin) dvmin = vv;
++                if (vv > dvmax) dvmax = vv;
++                dg.uv_n++;
++                if (u < -0.01f || u > 1.01f || vv < -0.01f || vv > 1.01f)
++                    dg.uv_out++;
++            }
++            const float pos[4] = { v[i].x, v[i].y, v[i].z, v[i].w };
++            for (int k = 0; k < 4; k++) {
++                int inf21;
++                if (d21_badf(pos[k], &inf21))
++                    inf21 ? inf_pos21++ : nan_pos21++;
++                if (pos[k] != pos[k])
++                    dg.nan_pos[xi]++;
++                else {
++                    if (pos[k] < dg.posmin[xi][k]) dg.posmin[xi][k] = pos[k];
++                    if (pos[k] > dg.posmax[xi][k]) dg.posmax[xi][k] = pos[k];
++                }
++            }
++            if (v[i].w <= 0)
++                dg.w_nonpos[xi]++;
++        }
++        if (cnt) {
++            dg.sr[xi] += sr / cnt;
++            dg.sg[xi] += sg / cnt;
++            dg.sb[xi] += sb / cnt;
++            dg.sa[xi] += sa2 / cnt;
++        }
++        if (mx < 16)
++            dg.black[xi]++;
++    }
++    /* v2.1 diag21 aggregate (read-only; no GL state, no shader change) */
++    {
++        int bg21 = t && tex_w[t] >= 256 && tex_h[t] >= 128 && nv <= 8;
++        int body21 = t && s->specular && !s->colorkey && tex_w[t] >= 128 && tex_h[t] >= 128 && nv > 8;
++        int cats[2] = { 0, bg21 ? 1 : body21 ? 2 : 3 };
++        unsigned long nan_light = 0, inf_light = 0;
++        d21_light_bad(s, &nan_light, &inf_light);
++        for (int ci = 0; ci < 2; ci++) {
++            int c = cats[ci];
++            dg.d21_draws[c]++;
++            dg.d21_sampled[c] += (unsigned long)sampled;
++            if (s->specular) dg.d21_spec_on[c]++;
++            if (s->fog) dg.d21_fog_on[c]++;
++            if (s->light) dg.d21_light_draws[c]++;
++            dg.d21_nan_fog[c] += nan_fog;
++            dg.d21_inf_fog[c] += inf_fog;
++            dg.d21_nan_uv[c] += nan_uv;
++            dg.d21_inf_uv[c] += inf_uv;
++            dg.d21_nan_pos[c] += nan_pos21;
++            dg.d21_inf_pos[c] += inf_pos21;
++            dg.d21_nan_light[c] += nan_light;
++            dg.d21_inf_light[c] += inf_light;
++            dg.d21_nan_state[c] += nan_light;
++            dg.d21_inf_state[c] += inf_light;
++            if (sampled) {
++                dg.d21_spec[c][0] += spr / sampled;
++                dg.d21_spec[c][1] += spg / sampled;
++                dg.d21_spec[c][2] += spb / sampled;
++                dg.d21_spec[c][3] += spa / sampled;
++                dg.d21_diff[c][0] += sr / sampled;
++                dg.d21_diff[c][1] += sg / sampled;
++                dg.d21_diff[c][2] += sb / sampled;
++                dg.d21_diff[c][3] += sa2 / sampled;
++                dg.d21_fogv[c] += fog_sum / sampled;
++                if (fog_min < dg.d21_fogmin[c]) dg.d21_fogmin[c] = fog_min;
++                if (fog_max > dg.d21_fogmax[c]) dg.d21_fogmax[c] = fog_max;
++                double smax = spr > spg ? (spr > spb ? spr : spb) : (spg > spb ? spg : spb);
++                if (smax / sampled < 16) dg.d21_black_spec[c]++;
++                if (smax / sampled > 240) dg.d21_white_spec[c]++;
++            }
++        }
++        int cat = cats[1];
++        if ((cat == 1 || cat == 2) && sampled) {
++            int known = 0;
++            for (int i = 0; i < dg.d21_nex; i++)
++                if (dg.d21_ex[i].cat == cat && dg.d21_ex[i].tex == t && dg.d21_ex[i].nv == nv)
++                    known = 1;
++            if (!known && dg.d21_nex < 10) {
++                int i = dg.d21_nex++;
++                dg.d21_ex[i].cat = cat;
++                dg.d21_ex[i].tex = t;
++                dg.d21_ex[i].nv = nv;
++                snprintf(dg.d21_ex[i].txt, sizeof dg.d21_ex[0].txt,
++                         "%s tex=%d %dx%d nv=%d x%d tb%d bl%d/%d/%d fog%d ck%d spec%d wrap%d "
++                         "specmean=%.0f,%.0f,%.0f,%.0f diffmean=%.0f,%.0f,%.0f,%.0f "
++                         "fogmean=%.3f fog=%.3f..%.3f nanfog=%lu/%lu nanuv=%lu nanpos=%lu nanlight=%lu",
++                         cat == 1 ? "bg" : "body", t, tex_w[t], tex_h[t], nv, s->xform, s->tex_blend,
++                         s->blend, s->src_blend, s->dst_blend, s->fog, s->colorkey, s->specular, s->tex_wrap,
++                         spr / sampled, spg / sampled, spb / sampled, spa / sampled,
++                         sr / sampled, sg / sampled, sb / sampled, sa2 / sampled,
++                         fog_sum / sampled, fog_min < 1e29f ? fog_min : 0, fog_max > -1e29f ? fog_max : 0,
++                         nan_fog, inf_fog, nan_uv, nan_pos21, nan_light);
++            }
++        }
++    }
++    /* background-like: a large texture (the .bg picture) or a wide draw over
++     * the upper part of the picture */
++    int bg = t && tex_w[t] >= 256 && tex_h[t] >= 128;
++    if (bg) {
++        dg.bg_draws++;
++        int known = 0;
++        for (int i = 0; i < dg.nbg; i++)
++            if (dg.bg_tex[i] == t)
++                known = 1;
++        if (!known && dg.nbg < 6) {
++            snprintf(dg.bg_ex[dg.nbg], sizeof dg.bg_ex[0],
++                     "tex=%d %dx%d alpha=%d x%d tb%d bl%d/%d/%d z%d/%d/%d fog%d wrap%d vp=%d,%d,%d,%d sc=%d,%d,%d,%d "
++                     "diffmean=%.0f,%.0f,%.0f uv=%.2f..%.2f,%.2f..%.2f nv=%d",
++                     t, tex_w[t], tex_h[t], tex_alpha[t], s->xform, s->tex_blend, s->blend, s->src_blend,
++                     s->dst_blend, s->z_test, s->z_func, s->z_write, s->fog, s->tex_wrap, s->vp_x, s->vp_y,
++                     s->vp_w, s->vp_h, sc[0], sc[1], sc[2], sc[3],
++                     sampled ? sr / sampled : 0, sampled ? sg / sampled : 0,
++                     sampled ? sb / sampled : 0, dumin, dumax, dvmin, dvmax, nv);
++            dg.bg_tex[dg.nbg++] = t;
++        }
++    }
++    /* v2.5 orden25: classify and record (read-only) */
++    { int cat = 0;
++      if (t && tex_w[t] >= 256 && tex_h[t] >= 128 && nv <= 8) cat = 1;
++      else if (t && s->specular && !s->colorkey && tex_w[t] >= 128 && tex_h[t] >= 128 && nv > 8) cat = 2;
++      else if (t && tex_w[t] >= 128 && tex_h[t] >= 128 && nv > 8) cat = 3;
++      ord_record(cat, s, t, nv, sampled ? sr / sampled : 0, sampled ? sg / sampled : 0,
++                 sampled ? sb / sampled : 0, sampled ? sa2 / sampled : 0); }
++}
++static void diag_clear(int x1, int y1, int x2, int y2, int flags, uint32_t argb)
++{
++    if (!dg_started)
++        diag_reset();
++    ord_record(4, NULL, 0, flags, (argb >> 16) & 255, (argb >> 8) & 255, argb & 255, (argb >> 24) & 255);
++    dg.clears++;
++    if (flags & 1)
++        dg.clear_color++;
++    if (flags & 2)
++        dg.clear_depth++;
++    for (int i = 0; i < dg.nclr; i++)
++        if (dg.clr[i].x1 == x1 && dg.clr[i].y1 == y1 && dg.clr[i].x2 == x2 && dg.clr[i].y2 == y2 &&
++            dg.clr[i].flags == flags && dg.clr[i].argb == argb) {
++            dg.clr[i].n++;
++            return;
++        }
++    if (dg.nclr < 8) {
++        dg.clr[dg.nclr].x1 = x1, dg.clr[dg.nclr].y1 = y1, dg.clr[dg.nclr].x2 = x2, dg.clr[dg.nclr].y2 = y2;
++        dg.clr[dg.nclr].flags = flags;
++        dg.clr[dg.nclr].argb = argb;
++        dg.clr[dg.nclr].n = 1;
++        dg.nclr++;
++    }
++}
++static void diag_upload(int id, int w, int h, int oldw, int oldh, int existed)
++{
++    if (!dg_started)
++        diag_reset();
++    dg.uploads++;
++    if (existed && oldw > 0) {
++        dg.reuploads++;
++        if (oldw != w || oldh != h) {
++            dg.size_changes++;
++            fprintf(stderr, "[diag17] tex id=%d re-upload size %dx%d -> %dx%d\n", id, oldw, oldh, w, h);
++            fflush(stderr);
++        }
++    }
++}
++static void diag_free(int id)
++{
++    (void)id;
++    if (!dg_started)
++        diag_reset();
++    dg.frees++;
++}
++static void diag_summary(const char *why)
++{
++    fprintf(stderr, "[diag17] seg=%lu race=%lu why=%s presents=%lu draws x0=%lu x1=%lu x2=%lu xother=%lu "
++                    "verts x0=%lu x1=%lu x2=%lu target=%ux%u render=%ux%u\n",
++            dg_seg_no, dg_race_no, why, dg_presents, dg.draws[0], dg.draws[1], dg.draws[2], dg.draws[3],
++            dg.verts[0], dg.verts[1], dg.verts[2], tw, th, rw, rh);
++    for (int i = 0; i < 4; i++)
++        if (dg.draws[i])
++            fprintf(stderr, "[diag17] x%d tex=%lu black-diffuse=%lu/%lu mean-diffuse=%.0f,%.0f,%.0f,%.0f fog=%lu "
++                            "blend=%lu zoff=%lu zwriteoff=%lu npot+wrap=%lu w<=0=%lu nan=%lu "
++                            "pos x=%.2f..%.2f y=%.2f..%.2f z=%.2f..%.2f w=%.2f..%.2f\n",
++                    i, dg.tex[i], dg.black[i], dg.draws[i],
++                    dg.sr[i] / dg.draws[i], dg.sg[i] / dg.draws[i], dg.sb[i] / dg.draws[i], dg.sa[i] / dg.draws[i],
++                    dg.fog[i], dg.blend[i], dg.zoff[i], dg.zwriteoff[i], dg.npotwrap[i], dg.w_nonpos[i],
++                    dg.nan_pos[i], dg.posmin[i][0], dg.posmax[i][0], dg.posmin[i][1], dg.posmax[i][1],
++                    dg.posmin[i][2], dg.posmax[i][2], dg.posmin[i][3], dg.posmax[i][3]);
++    fprintf(stderr, "[diag17] uv range u=%.2f..%.2f v=%.2f..%.2f out=%lu/%lu tex uploads=%lu frees=%lu "
++                    "reuploads=%lu size-changes=%lu distinct-used=%lu\n",
++            dg.umin, dg.umax, dg.vmin, dg.vmax, dg.uv_out, dg.uv_n, dg.uploads, dg.frees, dg.reuploads,
++            dg.size_changes, dg.tex_distinct);
++    fprintf(stderr, "[diag17] clears=%lu color=%lu depth=%lu", dg.clears, dg.clear_color, dg.clear_depth);
++    for (int i = 0; i < dg.nclr; i++)
++        fprintf(stderr, " [%d,%d-%d,%d f%d argb=%08x x%lu]", dg.clr[i].x1, dg.clr[i].y1, dg.clr[i].x2,
++                dg.clr[i].y2, dg.clr[i].flags, dg.clr[i].argb, dg.clr[i].n);
++    fprintf(stderr, "\n[diag17] scissor distinct=%d%s nonfull=%lu", dg.sc_nrect, dg.sc_other ? "+" : "",
++            dg.sc_nonfull);
++    for (int i = 0; i < dg.sc_nrect && i < 8; i++)
++        fprintf(stderr, " [%d,%d %dx%d]", dg.sc_rects[i][0], dg.sc_rects[i][1], dg.sc_rects[i][2],
++                dg.sc_rects[i][3]);
++    fprintf(stderr, "\n[diag17] bg draws=%lu", dg.bg_draws);
++    for (int i = 0; i < dg.nbg; i++)
++        fprintf(stderr, "\n[diag17] bg %s", dg.bg_ex[i]);
++    fprintf(stderr, "\n[diag17] combos distinct=%d other=%lu top:", dg.ncombo, dg.combo_other);
++    uint8_t printed[48] = { 0 };
++    for (int k = 0; k < 10; k++) {
++        int best = -1;
++        for (int i = 0; i < dg.ncombo; i++)
++            if (!printed[i] && (best < 0 || dg.combo[i].n > dg.combo[best].n))
++                best = i;
++        if (best < 0)
++            break;
++        printed[best] = 1;
++        fprintf(stderr, "\n[diag17] combo x%lu %s", dg.combo[best].n, dg.combo[best].txt);
++    }
++    { static const char *const d21_name[4] = { "all", "bg", "body", "other" };
++      for (int c = 0; c < 4; c++)
++          if (dg.d21_draws[c])
++              fprintf(stderr, "\n[diag21] %s draws=%lu sampled=%lu spec-on=%lu fog-on=%lu light=%lu "
++                              "mean-spec=%.0f,%.0f,%.0f,%.0f mean-diff=%.0f,%.0f,%.0f,%.0f "
++                              "black-spec=%lu white-spec=%lu fogmean=%.3f fog=%.3f..%.3f "
++                              "nan/inf fog=%lu/%lu uv=%lu/%lu pos=%lu/%lu light+state=%lu/%lu",
++                      d21_name[c], dg.d21_draws[c], dg.d21_sampled[c], dg.d21_spec_on[c], dg.d21_fog_on[c],
++                      dg.d21_light_draws[c],
++                      dg.d21_spec[c][0] / dg.d21_draws[c], dg.d21_spec[c][1] / dg.d21_draws[c],
++                      dg.d21_spec[c][2] / dg.d21_draws[c], dg.d21_spec[c][3] / dg.d21_draws[c],
++                      dg.d21_diff[c][0] / dg.d21_draws[c], dg.d21_diff[c][1] / dg.d21_draws[c],
++                      dg.d21_diff[c][2] / dg.d21_draws[c], dg.d21_diff[c][3] / dg.d21_draws[c],
++                      dg.d21_black_spec[c], dg.d21_white_spec[c], dg.d21_fogv[c] / dg.d21_draws[c],
++                      dg.d21_fogmin[c] < 1e29f ? dg.d21_fogmin[c] : 0,
++                      dg.d21_fogmax[c] > -1e29f ? dg.d21_fogmax[c] : 0,
++                      dg.d21_nan_fog[c], dg.d21_inf_fog[c], dg.d21_nan_uv[c], dg.d21_inf_uv[c],
++                      dg.d21_nan_pos[c], dg.d21_inf_pos[c], dg.d21_nan_light[c], dg.d21_inf_light[c]);
++      for (int i = 0; i < dg.d21_nex; i++)
++          fprintf(stderr, "\n[diag21] ex %s", dg.d21_ex[i].txt); }
++    GLint fbo_b = -1, prog_b = -1, tex_b = -1, vp[4] = { 0 }, scb[4] = { 0 }, zfunc = -1, bsrc = -1, bdst = -1;
++    GLboolean zwrite = 0;
++    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo_b);
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prog_b);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex_b);
++    glGetIntegerv(GL_VIEWPORT, vp);
++    glGetIntegerv(GL_SCISSOR_BOX, scb);
++    glGetIntegerv(GL_DEPTH_FUNC, &zfunc);
++    glGetIntegerv(GL_BLEND_SRC_RGB, &bsrc);
++    glGetIntegerv(GL_BLEND_DST_RGB, &bdst);
++    glGetBooleanv(GL_DEPTH_WRITEMASK, &zwrite);
++    fprintf(stderr, "\n[diag17] glstate fbo=%d prog=%d tex=%d viewport=%d,%d %dx%d scissor-test=%d "
++                    "scissor=%d,%d %dx%d depth-test=%d depth-write=%d depth-func=0x%x blend=%d src=0x%x dst=0x%x "
++                    "cull=%d err=0x%x\n",
++            fbo_b, prog_b, tex_b, vp[0], vp[1], vp[2], vp[3], glIsEnabled(GL_SCISSOR_TEST), scb[0], scb[1],
++            scb[2], scb[3], glIsEnabled(GL_DEPTH_TEST), zwrite, zfunc, glIsEnabled(GL_BLEND), bsrc, bdst,
++            glIsEnabled(GL_CULL_FACE), (unsigned)glGetError());
++    fflush(stderr);
++}
++static void diag_present(void)
++{
++    if (!dg_started)
++        diag_reset();
++    /* v2.5 orden25: dump the frame just drawn at capture presents
++     * (periodic300 and race+240/+960, same schedule as the FBO PPMs) */
++    { unsigned long nxt = dg_presents + 1;
++      int due = nxt % 300 == 0;
++      for (int i = 0; i < 2; i++)
++          if (cap_race_at[i] && nxt >= cap_race_at[i]) due = 1;
++      if (due && getenv("SR2_CAPTURE_DIR")) {
++          char why[64];
++          snprintf(why, sizeof why, "present%05lu-race%lu", nxt, dg_race_no);
++          ord_dump(why);
++      } }
++    ord_frame_reset();
++    dg_presents++;
++    if (dg_presents % 300 == 0)
++        cap_schedule("periodic300");
++    for (int i = 0; i < 2; i++)
++        if (cap_race_at[i] && dg_presents >= cap_race_at[i]) {
++            char why[32];
++            snprintf(why, sizeof why, "race%lu+%d", dg_race_no, i ? 960 : 240);
++            cap_schedule(why);
++            cap_race_at[i] = 0;
++        }
++    int heavy = dg_frame_heavy >= 60;
++    dg_frame_draws = dg_frame_heavy = 0;
++    if (heavy) {
++        dg_heavy_run++;
++        dg_light_run = 0;
++    } else {
++        dg_light_run++;
++        dg_heavy_run = 0;
++    }
++    if (!dg_in_race && dg_heavy_run >= 20) {
++        diag_summary("pre-race");
++        diag_reset();
++        dg_seg_no++;
++        dg_race_no++;
++        cap_race_at[0] = dg_presents + 240;
++        cap_race_at[1] = dg_presents + 960;
++        dg_in_race = 1;
++        fprintf(stderr, "[diag17] race %lu segment starts (presents=%lu)\n", dg_race_no, dg_presents);
++        fflush(stderr);
++        return;
++    }
++    if (dg_in_race && dg_light_run >= 180) {
++        diag_summary("race-end");
++        diag_reset();
++        dg_seg_no++;
++        dg_in_race = 0;
++        return;
++    }
++    if (dg_presents == 120 || dg_presents % 600 == 0)
++        diag_summary("periodic");
++}
++
+ static void set_u(int which, int n, float a, float b, float c, float d)
+ {
+     scene_prog *P = (scene_prog *)cur_p;
+@@ -354,29 +1005,30 @@ static const char *VS =
+  * texture's alpha when it has one; modulate alpha multiplies both; decal
+  * alpha blends the texture over the diffuse by its alpha; add adds */
+ static const char *FS =
+-    "uniform sampler2D u_tex; uniform float u_has_tex, u_tex_alpha, u_blend, u_ckey, u_spec, u_fog;\n"
++    "uniform sampler2D u_tex; uniform float u_has_tex, u_tex_alpha, u_blend, u_ckey, u_spec, u_fog, u_fault;\n"
+     "uniform vec4 u_fog_color; uniform vec2 u_fog_range;\n"
+     "float fog_k(float f) { float r = u_fog_range.y - u_fog_range.x;\n"
+     "  return r != 0.0 ? clamp((u_fog_range.y - f) / r, 0.0, 1.0) : (f < u_fog_range.y ? 1.0 : 0.0); }\n"
+     "varying vec4 v_diff; varying vec4 v_spec; varying vec2 v_uv; varying float v_fog;\n"
+     "void main() {\n"
+-    "  vec4 c = v_diff;\n"
++    "  vec4 c = v_diff; if (u_fault > 0.5 && u_fault < 1.5) c = vec4(1.0, 1.0, 1.0, c.a);\n"
+     "  if (u_has_tex > 0.5) {\n"
+     "    vec4 t = texture2D(u_tex, v_uv);\n"
+     "    if (u_ckey > 0.5 && t.a < 0.5 && t.r + t.g + t.b < 0.02) discard;\n"
+     "    float ta = u_tex_alpha > 0.5 ? t.a : c.a;\n"
+     "    if (u_blend < 1.5 || (u_blend > 6.5 && u_blend < 7.5)) c = vec4(t.rgb, ta);\n"
+-    "    else if (u_blend < 2.5) c = vec4(t.rgb * c.rgb, ta);\n"
++    "    else if (u_fault > 2.5) c = vec4(t.rgb, ta);\n    else if (u_blend < 2.5) c = vec4(t.rgb * c.rgb, ta);\n"
+     "    else if (u_blend < 3.5) c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n"
+     "    else if (u_blend < 4.5) c = t * c;\n"
+     "    else if (u_blend > 7.5) c = vec4(min(t.rgb + c.rgb, 1.0), c.a);\n"
+     "    else c = vec4(t.rgb * c.rgb, ta);\n"
+     "  }\n"
+     "  if (u_spec > 0.5) c.rgb = min(c.rgb + v_spec.rgb, 1.0);\n"
+-    "  if (u_fog > 0.5) {\n"
++    "  if (u_fog > 0.5 && !(u_fault > 1.5)) {\n"
+     "    float f = u_fog > 1.5 ? v_spec.a : fog_k(v_fog);\n"
+     "    c.rgb = mix(u_fog_color.rgb, c.rgb, f);\n"
+     "  }\n"
++    "  if (u_fault > 3.5 && u_ckey < 0.5) c.a = 1.0;\n"
+     "  gl_FragColor = c;\n"
+     "}\n";
+ 
+@@ -385,7 +1037,9 @@ static const char *BLIT_VS =
+     "void main() { gl_Position = a_pos; v_uv = a_uv; }\n";
+ static const char *BLIT_FS =
+     "uniform sampler2D u_tex; varying vec2 v_uv;\n"
+-    "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
++    /* H700 v2.3: the FBO's alpha is partial (clear alpha 0, SRC_ALPHA draws);
++     * the fbdev surface must not inherit it or Mali darkens the picture. */
++    "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
+ /* The picture smoothed as it is shown (gl_host_post_aa: the Switch's « Antialiasing » FXAA, owner
+  * 2026-12-06: the multisampled framebuffer was too slow): an edge-directed blur after Lottes' FXAA
+  * (NVIDIA, 2011; the algorithm, our own code, THIRD_PARTY.md). Where the four diagonal neighbours' luma
+@@ -598,6 +1252,7 @@ void gfxgl_texture(int id, int w, int h, const uint8_t *rgba)   /* id: 1..GFXGL_
+ /* the texels scanned for alpha, the GL upload and its mipmaps */
+ static void texture_upload(int id, int w, int h, const uint8_t *rgba)
+ {
++    diag_upload(id, w, h, tex_w[id], tex_h[id], textures[id] != 0);
+     if (!textures[id])
+         glGenTextures(1, &textures[id]);
+     int alpha = 0, keyonly = 1;
+@@ -609,7 +1264,63 @@ static void texture_upload(int id, int w, int h, const uint8_t *rgba)
+                 keyonly = 0;
+         }
+     }
++    tex_w[id] = (short)w; tex_h[id] = (short)h;
++    if ((w & (w - 1)) || (h & (h - 1))) { static unsigned npot_said;
++        if (npot_said < 24) { npot_said++; fprintf(stderr, "[diag] NPOT texture id=%d %dx%d alpha=%d\n", id, w, h, alpha); } }
+     tex_alpha[id] = (uint8_t)alpha;
++    if (w >= 128 && h >= 64) { /* v1.8: is the car/bg texel data itself black/transparent? */
++        unsigned long a0 = 0, black = 0; double mr = 0, mg = 0, mb = 0, ma = 0;
++        for (int i = 0; i < w * h; i++) { const uint8_t *px = rgba + 4 * i;
++            if (!px[3]) a0++; if (px[0] < 16 && px[1] < 16 && px[2] < 16) black++;
++            mr += px[0]; mg += px[1]; mb += px[2]; ma += px[3]; }
++        fprintf(stderr, "[diag18] tex id=%d %dx%d alpha=%d alpha0=%.1f%% black=%.1f%% mean=%.0f,%.0f,%.0f,%.0f\n",
++                id, w, h, alpha, 100.0 * a0 / (w * h), 100.0 * black / (w * h),
++                mr / (w * h), mg / (w * h), mb / (w * h), ma / (w * h)); }
++    /* v2.5 tex10: dump every upload of id 10 (RGB PPM + alpha PPM) */
++    if (id == 10 && getenv("SR2_CAPTURE_DIR") && tex10_count < 40 && w > 0 && h > 0) {
++        const char *dir = getenv("SR2_CAPTURE_DIR");
++        unsigned long a0 = 0, black = 0; double mr = 0, mg = 0, mb = 0, ma = 0;
++        uint32_t hash = 2166136261u;
++        for (int i = 0; i < w * h; i++) { const uint8_t *px = rgba + 4 * i;
++            if (!px[3]) a0++; if (px[0] < 16 && px[1] < 16 && px[2] < 16) black++;
++            mr += px[0]; mg += px[1]; mb += px[2]; ma += px[3];
++            for (int k = 0; k < 4; k++) hash = (hash ^ px[k]) * 16777619u; }
++        char path[1024];
++        snprintf(path, sizeof path, "%s/tex-id10-%02lu-present%05lu-race%lu-%dx%d.ppm",
++                 dir, tex10_count + 1, dg_presents, dg_race_no, w, h);
++        FILE *f = fopen(path, "wb");
++        if (f) { fprintf(f, "P6\n%d %d\n255\n", w, h);
++                 for (int i = 0; i < w * h; i++) fwrite(rgba + 4 * i, 1, 3, f);
++                 fclose(f); }
++        char apath[1024];
++        snprintf(apath, sizeof apath, "%s/tex-id10-%02lu-present%05lu-race%lu-%dx%d-alpha.ppm",
++                 dir, tex10_count + 1, dg_presents, dg_race_no, w, h);
++        FILE *af = fopen(apath, "wb");
++        if (af) { fprintf(af, "P6\n%d %d\n255\n", w, h);
++                  for (int i = 0; i < w * h; i++) { uint8_t g[3] = { rgba[4*i+3], rgba[4*i+3], rgba[4*i+3] }; fwrite(g, 1, 3, af); }
++                  fclose(af); }
++        tex10_count++;
++        fprintf(stderr, "[tex10] #%lu %s %dx%d presents=%lu race=%lu alpha=%d alpha0=%.1f%% black=%.1f%% mean=%.0f,%.0f,%.0f,%.0f hash=%08x\n",
++                tex10_count, path, w, h, dg_presents, dg_race_no, alpha,
++                100.0 * a0 / (w * h), 100.0 * black / (w * h),
++                mr / (w * h), mg / (w * h), mb / (w * h), ma / (w * h), hash);
++        fflush(stderr);
++    }
++    if (id == 10 && w > 0 && h > 0) { /* v2.6 diag26: latest CPU copy of tex10 */
++        uint8_t *copy = malloc((size_t)w * h * 4);
++        if (copy) {
++            uint32_t hash = 2166136261u;
++            memcpy(copy, rgba, (size_t)w * h * 4);
++            for (int i = 0; i < w * h * 4; i++)
++                hash = (hash ^ copy[i]) * 16777619u;
++            free(diag26_cpu);
++            diag26_cpu = copy;
++            diag26_cpu_w = w, diag26_cpu_h = h;
++            diag26_cpu_gen++;
++            diag26_cpu_presents = dg_presents, diag26_cpu_race = dg_race_no;
++            diag26_cpu_hash = hash;
++        }
++    }
+     tex_keyonly[id] = (uint8_t)(alpha && keyonly);
+     forget_texture(id);
+     glBindTexture(GL_TEXTURE_2D, textures[id]);
+@@ -641,6 +1352,7 @@ void gfxgl_texture_free(int id)
+ {
+     FLUSH_HELD();
+     if (id > 0 && id < MAX_TEX && textures[id] && current()) {
++        diag_free(id);
+         glDeleteTextures(1, &textures[id]);
+         textures[id] = 0;
+         tex_uploads[id] = 0;
+@@ -692,6 +1404,7 @@ void gfxgl_clear(int x1, int y1, int x2, int y2, int flags, uint32_t argb, float
+     FLUSH_HELD();
+     if (!current())
+         return;
++    diag_clear(x1, y1, x2, y2, flags, argb);
+     forget();
+     frame_decide((flags & 1) && x1 <= 0 && y1 <= 0 && x2 >= (int)tw && y2 >= (int)th);
+     bind_target();
+@@ -799,6 +1512,272 @@ static void draw_now(const hal_draw_state *s, int prim, const hal_vertex *v, int
+     SR2_DS_WRAP(SR2_DS_STATE, draw_now_body(s, prim, v, nv, idx, ni));   /* the bench's split (gfx_gl.h) */
+ }
+ 
++/* v2.6 diag26: automatic, read-only, image untouched. For BODY draws bound
++ * to tex10 (specular, no colour-key, tex>=128x128, nv>8; the black car in
++ * Select Transmission / Name Entry), at most 16 probes spaced >=300
++ * presents or on race change:
++ *  - vertex UVs: range/mean, out-of-range, 4x4 atlas-cell histogram;
++ *  - CPU nearest-texel sampling of the latest tex10 upload at those UVs
++ *    (GL orientation and V-flipped), mean/black/alpha0 of sampled texels;
++ *  - real GL binding: active unit, bound texture vs textures[10], program,
++ *    u_tex uniform, texture params, A_UV attrib state/pointer/stride;
++ *  - GPU readback of textures[10] via a temporary FBO (restored after),
++ *    dumped as PPM, hash/mean/black/alpha0 compared with the CPU copy,
++ *    and the same UVs sampled in the readback.
++ * Reading: CPU-sampled black => UVs point at black atlas area (or V flip);
++ * CPU fine but GPU readback differs => upload/binding; both fine but car
++ * black => shader/attrib path, not texture/UV. */
++#ifndef GL_ACTIVE_TEXTURE
++#define GL_ACTIVE_TEXTURE 0x84E0
++#endif
++#ifndef GL_ARRAY_BUFFER_BINDING
++#define GL_ARRAY_BUFFER_BINDING 0x8894
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_ENABLED
++#define GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_SIZE
++#define GL_VERTEX_ATTRIB_ARRAY_SIZE 0x8623
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_STRIDE
++#define GL_VERTEX_ATTRIB_ARRAY_STRIDE 0x8624
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_TYPE
++#define GL_VERTEX_ATTRIB_ARRAY_TYPE 0x8625
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_NORMALIZED
++#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED 0x886A
++#endif
++#ifndef GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING
++#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
++#endif
++static const uint8_t *diag26_sample(const uint8_t *img, int w, int h, float u, float v,
++                                    int wrap, int flip_v, int bottom_up)
++{
++    if (!img || w <= 0 || h <= 0 || u != u || v != v)
++        return NULL;
++    float uu = wrap ? u - floorf(u) : u < 0 ? 0 : u > 1 ? 1 : u;
++    float vv = wrap ? v - floorf(v) : v < 0 ? 0 : v > 1 ? 1 : v;
++    if (flip_v)
++        vv = 1.0f - vv;
++    int x = (int)(uu * w);
++    if (x >= w) x = w - 1;
++    if (x < 0) x = 0;
++    int yb = (int)(vv * h);            /* texel row from v=0 */
++    if (yb >= h) yb = h - 1;
++    if (yb < 0) yb = 0;
++    /* CPU upload rows are top-first: v=0 is the last row. GPU readback rows
++     * from glReadPixels are bottom-first: v=0 is the first row read. */
++    int row = bottom_up ? yb : h - 1 - yb;
++    return img + ((size_t)row * w + x) * 4;
++}
++static void diag26_probe(const hal_draw_state *s, int t, const hal_vertex *v, int nv,
++                         const uint16_t *idx, int ni, const scene_prog *P, GLsizei vs)
++{
++    const char *dir = getenv("SR2_CAPTURE_DIR");
++    if (!dir || t != 10 || !s->specular || s->colorkey || nv <= 8)
++        return;
++    if (tex_w[t] < 128 || tex_h[t] < 128 || !diag26_cpu)
++        return;
++    if (diag26_cpu_w != tex_w[t] || diag26_cpu_h != tex_h[t])
++        return;
++    if (diag26_probes >= 16)
++        return;
++    if (diag26_probes && dg_race_no == diag26_last_race &&
++        dg_presents - diag26_last_present < 300)
++        return;
++    diag26_probes++;
++    diag26_last_present = dg_presents;
++    diag26_last_race = dg_race_no;
++    const int w = diag26_cpu_w, h = diag26_cpu_h;
++    const int n = idx && ni > 0 ? ni : nv;
++    double um = 0, vm = 0;
++    float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
++    unsigned long out = 0, nanuv = 0, cell[16] = { 0 };
++    double cpu[4] = { 0 }, flip[4] = { 0 }, diff[4] = { 0 };
++    unsigned long cpu_black = 0, cpu_a0 = 0, flip_black = 0, sampled = 0;
++    for (int i = 0; i < n; i++) {
++        int vi = idx && ni > 0 ? idx[i] : i;
++        if (vi < 0 || vi >= nv)
++            continue;
++        float u = v[vi].u, vv = v[vi].v;
++        if (u != u || vv != vv) {
++            nanuv++;
++            continue;
++        }
++        sampled++;
++        um += u, vm += vv;
++        if (u < umin) umin = u;
++        if (u > umax) umax = u;
++        if (vv < vmin) vmin = vv;
++        if (vv > vmax) vmax = vv;
++        if (u < -0.01f || u > 1.01f || vv < -0.01f || vv > 1.01f)
++            out++;
++        float cu = u - floorf(u), cv = vv - floorf(vv);
++        int cx = (int)(cu * 4), cy = (int)(cv * 4);
++        if (cx > 3) cx = 3;
++        if (cy > 3) cy = 3;
++        cell[cy * 4 + cx]++;
++        const uint8_t *px = diag26_sample(diag26_cpu, w, h, u, vv, s->tex_wrap, 0, 0);
++        const uint8_t *pf = diag26_sample(diag26_cpu, w, h, u, vv, s->tex_wrap, 1, 0);
++        if (px) {
++            for (int k = 0; k < 4; k++)
++                cpu[k] += px[k];
++            if (px[0] < 16 && px[1] < 16 && px[2] < 16) cpu_black++;
++            if (!px[3]) cpu_a0++;
++        }
++        if (pf) {
++            for (int k = 0; k < 4; k++)
++                flip[k] += pf[k];
++            if (pf[0] < 16 && pf[1] < 16 && pf[2] < 16) flip_black++;
++        }
++        uint32_t d = v[vi].diffuse;
++        diff[0] += d >> 16 & 255, diff[1] += d >> 8 & 255;
++        diff[2] += d & 255, diff[3] += d >> 24 & 255;
++    }
++    if (!sampled)
++        return;
++    fprintf(stderr, "[diag26] probe=%lu presents=%lu race=%lu nv=%d ni=%d tex10=%dx%d cpu-gen=%lu "
++                    "cpu-upload-present=%lu cpu-hash=%08x wrap=%d tb%d bl%d/%d/%d fog%d ck%d spec%d "
++                    "uv u=%.3f..%.3f v=%.3f..%.3f mean=%.3f,%.3f out=%lu/%lu nan=%lu\n",
++            diag26_probes, dg_presents, dg_race_no, nv, ni, w, h, diag26_cpu_gen,
++            diag26_cpu_presents, diag26_cpu_hash, s->tex_wrap, s->tex_blend, s->blend,
++            s->src_blend, s->dst_blend, s->fog, s->colorkey, s->specular,
++            umin, umax, vmin, vmax, um / sampled, vm / sampled, out, sampled, nanuv);
++    fprintf(stderr, "[diag26] cells4x4(v0-row first)");
++    for (int i = 0; i < 16; i++)
++        fprintf(stderr, " %lu", cell[i]);
++    fprintf(stderr, "\n[diag26] cpu-sample mean=%.0f,%.0f,%.0f,%.0f black=%.1f%% alpha0=%.1f%% "
++                    "vflip mean=%.0f,%.0f,%.0f,%.0f black=%.1f%% diffmean=%.0f,%.0f,%.0f,%.0f\n",
++            cpu[0] / sampled, cpu[1] / sampled, cpu[2] / sampled, cpu[3] / sampled,
++            100.0 * cpu_black / sampled, 100.0 * cpu_a0 / sampled,
++            flip[0] / sampled, flip[1] / sampled, flip[2] / sampled, flip[3] / sampled,
++            100.0 * flip_black / sampled,
++            diff[0] / sampled, diff[1] / sampled, diff[2] / sampled, diff[3] / sampled);
++    for (int i = 0, shown = 0; i < n && shown < 8; i++) {
++        int vi = idx && ni > 0 ? idx[i] : i;
++        if (vi < 0 || vi >= nv)
++            continue;
++        const uint8_t *px = diag26_sample(diag26_cpu, w, h, v[vi].u, v[vi].v, s->tex_wrap, 0, 0);
++        fprintf(stderr, "[diag26] v%d uv=%.4f,%.4f cpu=%d,%d,%d,%d pos=%.2f,%.2f,%.2f,%.2f\n",
++                vi, v[vi].u, v[vi].v, px ? px[0] : -1, px ? px[1] : -1,
++                px ? px[2] : -1, px ? px[3] : -1, v[vi].x, v[vi].y, v[vi].z, v[vi].w);
++        shown++;
++    }
++    /* real GL binding / attrib state at this draw */
++    GLint active = -1, bound = -1, prog = -1, fbo_b = -1, abuf = -1, utex = -999;
++    GLint mag = -1, minf = -1, wraps = -1, wrapt = -1;
++    GLint a_en = -1, a_size = -1, a_type = -1, a_norm = -1, a_stride = -1, a_buf = -1;
++    void *a_ptr = NULL;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
++    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo_b);
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
++    if (P && P->tex >= 0)
++        glGetUniformiv((GLuint)prog, P->tex, &utex);
++    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &mag);
++    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minf);
++    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wraps);
++    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrapt);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a_en);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a_size);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a_type);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a_norm);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a_stride);
++    glGetVertexAttribiv(A_UV, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a_buf);
++    glGetVertexAttribPointerv(A_UV, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a_ptr);
++    fprintf(stderr, "[diag26] bind active=0x%x bound=%d textures10=%u match=%d prog=%d u_tex=%d fbo=%d "
++                    "arraybuf=%d mag=0x%x min=0x%x wrap=0x%x/0x%x tex_alpha=%d keyonly=%d mip=%d\n",
++            (unsigned)active, bound, textures[10], bound == (GLint)textures[10], prog, utex,
++            fbo_b, abuf, (unsigned)mag, (unsigned)minf, (unsigned)wraps, (unsigned)wrapt,
++            tex_alpha[10], tex_keyonly[10], tex_mip[10]);
++    fprintf(stderr, "[diag26] attrib-uv en=%d size=%d type=0x%x norm=%d stride=%d buf=%d ptr=%p "
++                    "expect-ptr=%p vs=%d off-u=%zu err=0x%x\n",
++            a_en, a_size, (unsigned)a_type, a_norm, a_stride, a_buf, a_ptr,
++            (void *)&v->u, (int)vs, offsetof(hal_vertex, u), (unsigned)glGetError());
++    /* GPU readback of textures[10] through a temporary FBO, then restore */
++    uint8_t *gpu = malloc((size_t)w * h * 4);
++    if (!gpu) {
++        fflush(stderr);
++        return;
++    }
++    GLuint tfbo = 0;
++    p_glGenFramebuffers(1, &tfbo);
++    p_glBindFramebuffer(GL_FRAMEBUFFER, tfbo);
++    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[10], 0);
++    GLenum status = p_glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    GLint pack = 4;
++    glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    memset(gpu, 0x5a, (size_t)w * h * 4);
++    if (status == GL_FRAMEBUFFER_COMPLETE)
++        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, gpu);
++    GLenum err = glGetError();
++    glPixelStorei(GL_PACK_ALIGNMENT, pack);
++    p_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fbo_b);
++    glDeleteFramebuffers(1, &tfbo);
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        fprintf(stderr, "[diag26] gpu-readback FAILED status=0x%x err=0x%x fbo-restored=%d\n",
++                (unsigned)status, (unsigned)err, fbo_b);
++        free(gpu);
++        fflush(stderr);
++        return;
++    }
++    uint32_t ghash = 2166136261u;
++    double gm[4] = { 0 };
++    unsigned long gblack = 0, ga0 = 0, gdiff = 0;
++    for (int yb = 0; yb < h; yb++)
++        for (int x = 0; x < w; x++) {
++            const uint8_t *g = gpu + ((size_t)yb * w + x) * 4;
++            const uint8_t *c = diag26_cpu + ((size_t)(h - 1 - yb) * w + x) * 4;
++            for (int k = 0; k < 4; k++) {
++                gm[k] += g[k];
++                ghash = (ghash ^ g[k]) * 16777619u;
++            }
++            if (g[0] < 16 && g[1] < 16 && g[2] < 16) gblack++;
++            if (!g[3]) ga0++;
++            if (memcmp(g, c, 4)) gdiff++;
++        }
++    double gs[4] = { 0 };
++    unsigned long gs_black = 0, gs_a0 = 0, gs_n = 0;
++    for (int i = 0; i < n; i++) {
++        int vi = idx && ni > 0 ? idx[i] : i;
++        if (vi < 0 || vi >= nv || v[vi].u != v[vi].u || v[vi].v != v[vi].v)
++            continue;
++        const uint8_t *px = diag26_sample(gpu, w, h, v[vi].u, v[vi].v, s->tex_wrap, 0, 1);
++        if (!px)
++            continue;
++        gs_n++;
++        for (int k = 0; k < 4; k++)
++            gs[k] += px[k];
++        if (px[0] < 16 && px[1] < 16 && px[2] < 16) gs_black++;
++        if (!px[3]) gs_a0++;
++    }
++    char path[1024];
++    snprintf(path, sizeof path, "%s/tex-id10-gpu-%02lu-present%05lu-race%lu-%dx%d.ppm",
++             dir, diag26_probes, dg_presents, dg_race_no, w, h);
++    FILE *f = fopen(path, "wb");
++    if (f) {
++        fprintf(f, "P6\n%d %d\n255\n", w, h);
++        for (int row = h - 1; row >= 0; row--)   /* readback is bottom-first */
++            for (int x = 0; x < w; x++)
++                fwrite(gpu + ((size_t)row * w + x) * 4, 1, 3, f);
++        fclose(f);
++    }
++    fprintf(stderr, "[diag26] gpu-readback %s status=complete err=0x%x mean=%.0f,%.0f,%.0f,%.0f "
++                    "black=%.1f%% alpha0=%.1f%% hash=%08x cpu-hash=%08x texels-diff-cpu=%lu/%d\n",
++            path, (unsigned)err, gm[0] / (w * h), gm[1] / (w * h), gm[2] / (w * h),
++            gm[3] / (w * h), 100.0 * gblack / (w * h), 100.0 * ga0 / (w * h),
++            ghash, diag26_cpu_hash, gdiff, w * h);
++    if (gs_n)
++        fprintf(stderr, "[diag26] gpu-sample mean=%.0f,%.0f,%.0f,%.0f black=%.1f%% alpha0=%.1f%% n=%lu\n",
++                gs[0] / gs_n, gs[1] / gs_n, gs[2] / gs_n, gs[3] / gs_n,
++                100.0 * gs_black / gs_n, 100.0 * gs_a0 / gs_n, gs_n);
++    free(gpu);
++    fflush(stderr);
++}
++
+ static void draw_now_body(const hal_draw_state *s, int prim, const hal_vertex *v, int nv, const uint16_t *idx, int ni)
+ {
+     static const GLenum MODE[] = { GL_TRIANGLES, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN };
+@@ -849,18 +1828,23 @@ static void draw_now_body(const hal_draw_state *s, int prim, const hal_vertex *v
+         glScissor(sc[0], sc[1], sc[2], sc[3]);
+         memcpy(gc.sc, sc, sizeof sc);
+     }
+-    if (full || gc.zr[0] != s->z_min || gc.zr[1] != s->z_max) {
++    if (full || gc.zr[0] != s->z_min || gc.zr[1] != s->z_max) { /* full: present/write reset range to 0..1 */
+         glDepthRange(s->z_min, s->z_max);
+         gc.zr[0] = s->z_min, gc.zr[1] = s->z_max;
+     }
+     /* SR2_GFX_FAULT=notex: every draw untextured, a fault on purpose that the
+      * shot comparison must catch (docs/testing: the deliberate fault) */
+-    static int notex = -1;
++    static int notex = -1; static float fault_v;
+     if (notex < 0) {
+         const char *f = getenv("SR2_GFX_FAULT");
+-        notex = f && !strcmp(f, "notex");
++        if (!f || !*f)
++            f = "none";             /* v1.8: normal colours; fault only by marker/env */
++        notex = !strcmp(f, "notex");
++        fault_v = !strcmp(f, "whitediff") ? 1 : !strcmp(f, "nofog") ? 2 : !strcmp(f, "texonly") ? 3 : !strcmp(f, "opaque") ? 4 : 0;
++        fprintf(stderr, "[diag18] SR2_GFX_FAULT=%s (normal default)\n", f), fflush(stderr);
+     }
+     int t = !notex && s->texture > 0 && s->texture < MAX_TEX && textures[s->texture] && !PROF_ABL(PROF_ABL_NOTEX) ? s->texture : 0;
++    diag_draw(s, t, sc, v, nv);
+     const scene_prog *P = program_for(s, t);
+     if (full || cur_p != P) {
+         p_glUseProgram(P->p);
+@@ -911,6 +1895,7 @@ static void draw_now_body(const hal_draw_state *s, int prim, const hal_vertex *v
+         set_u(U_TEX_ALPHA, 1, tex_alpha[t] ? 1.0f : 0.0f, 0, 0, 0);
+     }
+     set_u(U_BLEND, 1, (float)s->tex_blend, 0, 0, 0);
++    set_u(U_FAULT, 1, fault_v, 0, 0, 0);
+     set_u(U_CKEY, 1, s->colorkey ? 1.0f : 0.0f, 0, 0, 0);
+     set_u(U_SPEC, 1, s->specular ? 1.0f : 0.0f, 0, 0, 0);
+     set_u(U_FOG, 1, PROF_ABL(PROF_ABL_NOFOG) ? 0.0f : (float)s->fog, 0, 0, 0);
+@@ -1069,6 +2054,7 @@ static void draw_now_body(const hal_draw_state *s, int prim, const hal_vertex *v
+ #endif
+     if (L)
+         p_glVertexAttribPointer(A_NRM, 3, GL_FLOAT, GL_FALSE, vs, lv->n);
++    diag26_probe(s, t, v, nv, idx, ni, P, vs);   /* v2.6 read-only, no image change */
+     WORK_R_ADD(WR_CL_DRAWS, 1);                 /* bench.csv's r_cl_* (work.h): what vitaGL copies */
+     WORK_R_ADD(WR_CL_VBYTES, (size_t)nv * (size_t)vs);
+     WORK_R_ADD(WR_CL_IBYTES, idx ? (size_t)ni * 2 : 0);
+@@ -1193,6 +2179,59 @@ void gfxgl_write(const uint8_t *rgba)
+     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+ }
+ 
++/* v2.4: dump the resolved FBO picture as binary PPM (P6, top row first)
++ * plus RGBA stats, so the internal pixels can be compared with a photo of
++ * the panel. Read-only: binds the FBO, reads, restores pack alignment;
++ * present() rebinds framebuffer 0 and resets state right after. */
++static void cap_fbo_ppm(void)
++{
++    const char *dir = getenv("SR2_CAPTURE_DIR");
++    if (!cap_pending || !dir || !*dir)
++        return;
++    cap_pending = 0;
++    int w = (int)rw, h = (int)rh;
++    if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
++        return;
++    unsigned char *px = malloc((size_t)w * h * 4);
++    if (!px)
++        return;
++    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
++    glPixelStorei(GL_PACK_ALIGNMENT, 4);
++    unsigned glerr = (unsigned)glGetError();
++    double sr = 0, sg = 0, sb = 0, sa = 0;
++    unsigned long black = 0, alpha0 = 0, n = (unsigned long)w * h;
++    int amin = 255, amax = 0;
++    for (unsigned long i = 0; i < n; i++) {
++        sr += px[i * 4]; sg += px[i * 4 + 1]; sb += px[i * 4 + 2]; sa += px[i * 4 + 3];
++        if (px[i * 4] < 16 && px[i * 4 + 1] < 16 && px[i * 4 + 2] < 16) black++;
++        if (!px[i * 4 + 3]) alpha0++;
++        if (px[i * 4 + 3] < amin) amin = px[i * 4 + 3];
++        if (px[i * 4 + 3] > amax) amax = px[i * 4 + 3];
++    }
++    char path[1024];
++    snprintf(path, sizeof path, "%s/captura-%02lu-present%05lu-race%lu-%s.ppm",
++             dir, cap_count + 1, dg_presents, dg_race_no, cap_reason);
++    FILE *f = fopen(path, "wb");
++    if (!f) {
++        fprintf(stderr, "[captura] ERROR no se pudo crear %s\n", path);
++        fflush(stderr);
++        free(px);
++        return;
++    }
++    fprintf(f, "P6\n%d %d\n255\n", w, h);
++    for (int y = h - 1; y >= 0; y--)
++        for (int x = 0; x < w; x++)
++            fwrite(px + ((size_t)y * w + x) * 4, 1, 3, f);
++    fclose(f);
++    cap_count++;
++    fprintf(stderr, "[captura] %s %dx%d presents=%lu race=%lu mean=%.0f,%.0f,%.0f alpha-mean=%.0f alpha=%d..%d alpha0=%.1f%% black=%.1f%% glerr=0x%x\n",
++            path, w, h, dg_presents, dg_race_no, sr / n, sg / n, sb / n, sa / n,
++            amin, amax, 100.0 * alpha0 / n, 100.0 * black / n, glerr);
++    fflush(stderr);
++    free(px);
++}
+ void gfxgl_present(void)
+ {
+     static_frame();                             /* the frozen meshes' buffers: their frame count (static.c) */
+@@ -1200,6 +2239,7 @@ void gfxgl_present(void)
+     static const float QUAD[] = { -1, -1, 0, 1, 0, 0,  1, -1, 0, 1, 1, 0,  -1, 1, 0, 1, 0, 1,  1, 1, 0, 1, 1, 1 };
+     if (!current())
+         return;
++    diag_present();
+     forget();
+ #ifdef SR2_PROF
+     static int sync = -1;
+@@ -1231,6 +2271,7 @@ void gfxgl_present(void)
+     }
+     PROF_BEGIN(t_blit);
+     resolve();
++    cap_fbo_ppm();
+     int ww = (int)tw, wh = (int)th;
+     gl_host_size(&ww, &wh);
+     /* the picture, at its own aspect, as large as the window allows, centred */

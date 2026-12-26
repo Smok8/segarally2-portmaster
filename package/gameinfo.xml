@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./SegaRally2.sh</path>
+    <name>Sega Rally Championship 2</name>
+    <desc>Sega Rally Championship 2 de PC recompilado a nativo (RetroValou), BYOF copia europea EI-1183 en ingles preparada con prepare_game.py en segarally2/gamedata/. En ingles (copia probada; otras ediciones europeas sin verificar), clasico 640x480, campeonato 10 anos. v3 final confirmada en RG40XX H/Knulli. Controles: stick/cruceta direccion, R2/R acelerar, L2/L frenar, A subir marcha/confirmar, Y bajar marcha, B freno de mano/atras, X vista, Start inicio, Select atras, Select+Start salir.</desc>
+    <releasedate>19990225T000000</releasedate>
+    <developer>SEGA / RetroValou</developer>
+    <publisher>SEGA</publisher>
+    <genre>Racing</genre>
+    <players>1-2</players>
+    <image>./segarally2/cover.png</image>
+  </game>
+</gameList>

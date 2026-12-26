@@ -1,0 +1,225 @@
+diff --git a/platform/linux/hal_sdl3.c b/platform/linux/hal_sdl3.c
+index ea8d1e5..709180c 100644
+--- a/platform/linux/hal_sdl3.c
++++ b/platform/linux/hal_sdl3.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <semaphore.h>
++#include <dlfcn.h>
+ #include <SDL3/SDL.h>
+ #include "hal.h"
+ #include "gl_host.h"
+@@ -147,8 +148,120 @@ static SDL_GLContext ctx;
+ static SDL_ThreadID ctx_thread;
+ static int ctx_state, ctx_es;           /* 0 not tried, 1 made, -1 none; an OpenGL ES context */
+ 
++/* H700 (Knulli/Mali fbdev): SDL3 has no fbdev video driver, so the window is
++ * SDL dummy (pads/audio/events) and the GLES2 context is our own EGL fbdev
++ * one, dlopen'ed from the firmware blob (the OpenCMR2 pattern). ROCKNIX
++ * (kmsdrm/Mesa) keeps the SDL context: SR2_H700_EGL=fbdev selects this. */
++typedef void *EGLDisplay; typedef void *EGLConfig; typedef void *EGLSurface; typedef void *EGLContext;
++typedef int EGLint; typedef unsigned int EGLBoolean;
++struct sr2_fbdev_window { unsigned short width, height; };
++static void *egl_lib;
++static EGLDisplay egl_dpy; static EGLSurface egl_surf; static EGLContext egl_ctx;
++static struct sr2_fbdev_window fbdev_win;
++static int panel_w = 640, panel_h = 480;
++static int h700_fbdev(void)
++{
++    const char *e = getenv("SR2_H700_EGL");
++    return e && !strcmp(e, "fbdev");
++}
++static void *egl_sym(const char *name)
++{
++    if (!egl_lib) egl_lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
++    return egl_lib ? dlsym(egl_lib, name) : NULL;
++}
++static int egl_fbdev_current(void)
++{
++    if (ctx_state == 0) {
++        ctx_state = -1;
++        const char *pw = getenv("SR2_PANEL_W"), *ph = getenv("SR2_PANEL_H");
++        if (pw && atoi(pw) > 0) panel_w = atoi(pw);
++        if (ph && atoi(ph) > 0) panel_h = atoi(ph);
++        fbdev_win.width = (unsigned short)panel_w;
++        fbdev_win.height = (unsigned short)panel_h;
++        typedef EGLDisplay (*getdisp_fn)(void *);
++        typedef EGLBoolean (*init_fn)(EGLDisplay, EGLint *, EGLint *);
++        typedef EGLBoolean (*bind_fn)(EGLint);
++        typedef EGLBoolean (*choose_fn)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
++        typedef EGLContext (*ctx_fn)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
++        typedef EGLSurface (*surf_fn)(EGLDisplay, EGLConfig, void *, const EGLint *);
++        typedef EGLBoolean (*cur_fn)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
++        typedef EGLint (*err_fn)(void);
++        getdisp_fn getdisp = (getdisp_fn)egl_sym("eglGetDisplay");
++        init_fn init = (init_fn)egl_sym("eglInitialize");
++        bind_fn bind = (bind_fn)egl_sym("eglBindAPI");
++        choose_fn choose = (choose_fn)egl_sym("eglChooseConfig");
++        ctx_fn mkctx = (ctx_fn)egl_sym("eglCreateContext");
++        surf_fn mksurf = (surf_fn)egl_sym("eglCreateWindowSurface");
++        cur_fn cur = (cur_fn)egl_sym("eglMakeCurrent");
++        err_fn err = (err_fn)egl_sym("eglGetError");
++        if (!getdisp || !init || !choose || !mkctx || !mksurf || !cur) {
++            fprintf(stderr, "[hal] libEGL.so.1 missing symbols\n");
++            return 0;
++        }
++        egl_dpy = getdisp(NULL);
++        EGLint major = 0, minor = 0;
++        if (!egl_dpy || !init(egl_dpy, &major, &minor)) {
++            fprintf(stderr, "[hal] eglInitialize failed 0x%x\n", err ? err() : 0);
++            return 0;
++        }
++        if (bind) bind(0x30A0); /* EGL_OPENGL_ES_API */
++        /* v1.5: ES3 context first. Mali-G31 is GLES 3.2 but an ES2 context
++         * applies ES2 texture rules: NPOT + REPEAT = incomplete (black)
++         * texture, which desktop GL / vitaGL / Switch Mesa never hit.
++         * The shaders are GLSL ES 1.00, valid in an ES3 context. */
++        EGLConfig config = NULL; EGLint ncfg = 0; int es_ver = 3;
++        const EGLint cfg3[] = {0x3033, 0x0004, 0x3040, 0x0040, /* WINDOW, RENDERABLE ES3 */
++                              0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8,
++                              0x3025, 0, 0x3026, 0, 0x3038};
++        if (!choose(egl_dpy, cfg3, &config, 1, &ncfg) || ncfg < 1) {
++            es_ver = 2; ncfg = 0;
++            const EGLint cfg2[] = {0x3033, 0x0004, 0x3040, 0x0004,
++                                  0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8,
++                                  0x3025, 0, 0x3026, 0, 0x3038};
++            if (!choose(egl_dpy, cfg2, &config, 1, &ncfg) || ncfg < 1) {
++                fprintf(stderr, "[hal] no GLES EGL config 0x%x\n", err ? err() : 0);
++                return 0;
++            }
++        }
++        {   typedef EGLBoolean (*attr_fn)(EGLDisplay, EGLConfig, EGLint, EGLint *);
++            attr_fn geta = (attr_fn)egl_sym("eglGetConfigAttrib");
++            EGLint v[8] = {0};
++            if (geta) { const EGLint at[] = {0x3024,0x3023,0x3022,0x3021,0x3025,0x3026,0x3040,0x3033};
++                        for (int i = 0; i < 8; i++) geta(egl_dpy, config, at[i], &v[i]); }
++            fprintf(stderr, "[hal] EGL config RGBA=%d%d%d%d depth=%d stencil=%d renderable=0x%x surface=0x%x es=%d\n",
++                    v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],es_ver);
++        }
++        const EGLint cattr[] = {0x3098, es_ver, 0x3038}; /* CONTEXT_CLIENT_VERSION */
++        egl_ctx = mkctx(egl_dpy, config, NULL, cattr);
++        if (!egl_ctx && es_ver == 3) { es_ver = 2; const EGLint c2[] = {0x3098, 2, 0x3038};
++            egl_ctx = mkctx(egl_dpy, config, NULL, c2); }
++        fprintf(stderr, "[hal] EGL context ES%d\n", es_ver);
++        egl_surf = mksurf(egl_dpy, config, &fbdev_win, NULL);
++        if (!egl_ctx || !egl_surf || !cur(egl_dpy, egl_surf, egl_surf, egl_ctx)) {
++            fprintf(stderr, "[hal] EGL fbdev context/surface failed 0x%x\n", err ? err() : 0);
++            return 0;
++        }
++        typedef EGLBoolean (*swapint_fn)(EGLDisplay, EGLint);
++        swapint_fn swapint = (swapint_fn)egl_sym("eglSwapInterval");
++        if (swapint) swapint(egl_dpy, 1);
++        fprintf(stderr, "[hal] EGL %d.%d fbdev %dx%d GLES2\n", major, minor, panel_w, panel_h);
++        ctx_es = 1;
++        ctx_thread = SDL_GetCurrentThreadID();
++        ctx_state = 1;
++    }
++    if (ctx_state == 1 && SDL_GetCurrentThreadID() != ctx_thread) {
++        typedef EGLBoolean (*cur_fn)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
++        cur_fn cur = (cur_fn)egl_sym("eglMakeCurrent");
++        if (cur) cur(egl_dpy, egl_surf, egl_surf, egl_ctx);
++        ctx_thread = SDL_GetCurrentThreadID();
++    }
++    return ctx_state == 1;
++}
++
+ int gl_host_current(void)
+ {
++    if (h700_fbdev())
++        return egl_fbdev_current();
+     if (ctx_state == 0) {
+         ctx_state = -1;
+         if (headless || !window || !(ctx = SDL_GL_CreateContext(window))) {
+@@ -171,6 +284,17 @@ int gl_host_current(void)
+ 
+ void *gl_host_proc(const char *name)
+ {
++    if (h700_fbdev()) {
++        typedef void *(*proc_fn)(const char *);
++        proc_fn proc = (proc_fn)egl_sym("eglGetProcAddress");
++        void *p = proc ? proc(name) : NULL;
++        if (!p) {
++            static void *gles;
++            if (!gles) gles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
++            if (gles) p = dlsym(gles, name);
++        }
++        return p;
++    }
+     return (void *)SDL_GL_GetProcAddress(name);
+ }
+ 
+@@ -218,6 +342,7 @@ const char *gl_host_shader_head(void)
+ 
+ void gl_host_size(int *w, int *h)
+ {
++    if (h700_fbdev()) { *w = panel_w; *h = panel_h; return; }
+     SDL_GetWindowSizeInPixels(window, w, h);
+ }
+ 
+@@ -238,7 +363,12 @@ uint64_t hal_bench_ns(void)
+ 
+ void gl_host_swap(void)
+ {
+-    SDL_GL_SwapWindow(window);
++    if (h700_fbdev()) {
++        typedef EGLBoolean (*swap_fn)(EGLDisplay, EGLSurface);
++        swap_fn swap = (swap_fn)egl_sym("eglSwapBuffers");
++        if (swap && egl_dpy && egl_surf) swap(egl_dpy, egl_surf);
++    } else
++        SDL_GL_SwapWindow(window);
+     glFinish();
+     static unsigned swaps;
+     static int told;
+@@ -267,8 +397,8 @@ void gl_host_thread_report(void)
+ void gl_host_picture(uint32_t w, uint32_t h)
+ {
+     SDL_Rect r;
+-    if (headless || sr2_harness_keys() || !window)
+-        return;
++    if (headless || sr2_harness_keys() || !window || getenv("SR2_PANEL_W"))
++        return; /* handheld: the panel is fixed, the FBO present scales */
+     if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &r) && (w > (uint32_t)r.w || h > (uint32_t)r.h)) {
+         float k = SDL_min((float)r.w / (float)w, (float)r.h / (float)h);
+         w = (uint32_t)((float)w * k), h = (uint32_t)((float)h * k);
+@@ -288,12 +418,20 @@ int hal_init(const char *title)
+         headless = 1;
+         return 0;
+     }
+-    /* OpenGL 2.1 (gfx_gl.c keeps to its subset shared with ES 2.0) */
++    /* H700: GLES 2.0 context (gfx_gl.c keeps to the GL 2.1 / ES 2.0 subset);
++     * on Knulli the context is our EGL fbdev one and SDL is dummy video. */
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, gl_host_direct() ? 24 : 0);   /* drawn on the window (a test): its own depth */
+-    window = SDL_CreateWindow(title, 640, 480, SDL_WINDOW_RESIZABLE | (headless ? 0 : SDL_WINDOW_OPENGL));
++    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, gl_host_direct() ? 24 : 0);
++    {
++        const char *pw = getenv("SR2_PANEL_W"), *ph = getenv("SR2_PANEL_H");
++        if (pw && atoi(pw) > 0) panel_w = atoi(pw);
++        if (ph && atoi(ph) > 0) panel_h = atoi(ph);
++    }
++    window = SDL_CreateWindow(title, panel_w, panel_h,
++                              (headless || h700_fbdev()) ? 0 : SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+     const char *fake = getenv("SR2_FAKE_PAD");
+     if (fake && *fake == '1') {                         /* a virtual gamepad, to test the joystick path */
+         SDL_VirtualJoystickDesc d;
+@@ -355,6 +493,15 @@ void hal_pump(void)
+         else if (e.type == SDL_EVENT_GAMEPAD_REMOVED)
+             pad_removed(e.gdevice.which);
+     }
++    /* H700: Select+Start exits cleanly here (no gptokeyb kill, which left
++     * controls dead in Kero when it could not reach the game process). */
++    for (int i = 0; i < MAX_PADS; i++)
++        if (pads[i] && SDL_GetGamepadButton(pads[i], SDL_GAMEPAD_BUTTON_BACK)
++                    && SDL_GetGamepadButton(pads[i], SDL_GAMEPAD_BUTTON_START)) {
++            fprintf(stderr, "[hal] Select+Start: exit\n");
++            SDL_Quit();
++            exit(0);
++        }
+     int n = 0;
+     const bool *state = SDL_GetKeyboardState(&n);
+     memset(keys, 0, sizeof keys);
